@@ -928,7 +928,7 @@
       #define HAS_BLUETOOTH false
       #define HAS_BLE true
       #define HAS_CONSOLE false
-      #define HAS_PMU false
+      #define HAS_PMU true
       #define HAS_NP false
       #define HAS_SD false
       #define HAS_TCXO true
@@ -976,11 +976,12 @@
       const int pin_reset = 42;    // LR1110_NRESET_PIN
       const int pin_tcxo_enable = -1;
 
-      // Battery / VBUS sense ADC pins (not yet exposed over KISS,
-      // kept here for future use)
-      const int pin_vbat = 2;      // A0, battery level divider
-      const int pin_vcc = 4;       // A1, VCC voltage divider
-      const int pin_vchg = 5;      // A2, charger insert detect
+      // Battery / charger pins (verified on T1000-E hardware)
+      const int pin_vbat = 2;          // P0.02 / AIN0, battery divider ADC
+      const int pin_sense_en = 38;     // P1.06, sensor/battery divider supply enable
+      const int pin_chrg_det = 35;     // P1.03, charge status, active LOW
+      const int pin_chrg_done = 36;    // P1.04, charge complete, active LOW
+      const int pin_ext_pwr = 5;       // P0.05, external power detect, active HIGH
 
     #else
       #error An unsupported nRF board was selected. Cannot compile RNode firmware.

@@ -181,6 +181,80 @@ float pmu_temperature = PMU_TEMP_MIN-1;
   bool bat_voltage_dropping = false;
   float bat_delay_v = 0;
   float bat_state_change_v = 0;
+#elif BOARD_MODEL == BOARD_T1000E
+  // The Seeeduino nRF52 core returns the raw 12-bit SAADC value from
+  // analogRead() after analogReadResolution(12); AR_INTERNAL_3_0 sets the
+  // full-scale range to 3.0 V. The battery divider has a 2.0 multiplier.
+  #define T1000E_BAT_ADC_MAX          4095.0f
+  #define T1000E_BAT_ADC_REF_MV       3000.0f
+  #define T1000E_BAT_ADC_MULTIPLIER   2.0f
+  #define T1000E_BAT_ADC_SAMPLES      8
+  #define T1000E_BAT_MEASURE_MS       10000
+  #define T1000E_BAT_REPORT_MS        30000
+  #define T1000E_BAT_REPORT_DELTA     2
+
+  // T1000-E open-circuit voltage curve in mV (100% down to 0%, 10% steps),
+  // from Meshtastic's tracker-t1000-e board definition.
+  static const uint16_t t1000e_bat_ocv_mv[11] = {
+    4190, 4042, 3957, 3885, 3820, 3776,
+    3746, 3725, 3696, 3644, 3100
+  };
+
+  uint32_t t1000e_bat_last_measure_ms = 0;
+  uint32_t t1000e_bat_last_report_ms = 0;
+  bool t1000e_bat_measured_once = false;
+  bool t1000e_bat_filter_ready = false;
+  bool t1000e_bat_measurement_valid = false;
+  bool t1000e_bat_report_pending = true;
+  float t1000e_bat_filtered_mv = 0.0f;
+  uint8_t t1000e_bat_reported_percent = 0;
+  uint8_t t1000e_bat_ble_percent = 0xFF;
+
+  uint8_t t1000e_bat_percent_from_mv(float mv) {
+    if (mv >= (float)t1000e_bat_ocv_mv[0]) { return 100; }
+    if (mv <= (float)t1000e_bat_ocv_mv[10]) { return 0; }
+    for (uint8_t i = 0; i < 10; i++) {
+      if (mv >= (float)t1000e_bat_ocv_mv[i+1]) {
+        float span = (float)t1000e_bat_ocv_mv[i] - (float)t1000e_bat_ocv_mv[i+1];
+        float frac = (mv - (float)t1000e_bat_ocv_mv[i+1]) / span;
+        float pct = (90.0f - 10.0f * i) + 10.0f * frac;
+        return (uint8_t)(pct + 0.5f);
+      }
+    }
+    return 0;
+  }
+
+  uint8_t t1000e_bat_state_from_pins() {
+    bool ext_power = (digitalRead(pin_ext_pwr) == HIGH);
+    if (!ext_power) { return BATTERY_STATE_DISCHARGING; }
+    bool charging = (digitalRead(pin_chrg_det) == LOW);
+    bool charge_done = (digitalRead(pin_chrg_done) == LOW);
+    if (charging) { return BATTERY_STATE_CHARGING; }
+    if (charge_done) { return BATTERY_STATE_CHARGED; }
+    return BATTERY_STATE_UNKNOWN;
+  }
+
+  bool t1000e_bat_read_voltage_mv(float *voltage_mv) {
+    // P1.06 gates the battery divider supply; keep it on only while sampling.
+    digitalWrite(pin_sense_en, HIGH);
+    uint32_t raw_sum = 0;
+    uint8_t valid_samples = 0;
+    for (uint8_t i = 0; i < T1000E_BAT_ADC_SAMPLES; i++) {
+      uint32_t raw = analogRead(pin_vbat);
+      if (raw > 0 && raw < 4095) {
+        raw_sum += raw;
+        valid_samples++;
+      }
+    }
+    digitalWrite(pin_sense_en, LOW);
+    if (valid_samples < (T1000E_BAT_ADC_SAMPLES / 2)) { return false; }
+    float avg_raw = (float)raw_sum / (float)valid_samples;
+    float adc_mv = avg_raw * T1000E_BAT_ADC_REF_MV / T1000E_BAT_ADC_MAX;
+    float bat_mv = adc_mv * T1000E_BAT_ADC_MULTIPLIER;
+    if (bat_mv < 1500.0f || bat_mv > 5500.0f) { return false; }
+    *voltage_mv = bat_mv;
+    return true;
+  }
 #endif
 
 uint32_t last_pmu_update = 0;
@@ -203,7 +277,60 @@ void measure_temperature() {
 }
 
 void measure_battery() {
-  #if BOARD_MODEL == BOARD_RNODE_NG_21 || BOARD_MODEL == BOARD_LORA32_V2_1 || BOARD_MODEL == BOARD_HELTEC32_V3 || BOARD_MODEL == BOARD_HELTEC32_V4 || BOARD_MODEL == BOARD_TDECK || BOARD_MODEL == BOARD_T3S3 || BOARD_MODEL == BOARD_HELTEC_T114 || BOARD_MODEL == BOARD_TECHO
+  #if BOARD_MODEL == BOARD_T1000E
+    uint32_t now = millis();
+    if (!t1000e_bat_measured_once || (uint32_t)(now - t1000e_bat_last_measure_ms) >= T1000E_BAT_MEASURE_MS) {
+      t1000e_bat_measured_once = true;
+      t1000e_bat_last_measure_ms = now;
+      float battery_mv = 0.0f;
+      if (t1000e_bat_read_voltage_mv(&battery_mv)) {
+        if (!t1000e_bat_filter_ready) {
+          t1000e_bat_filtered_mv = battery_mv;
+          t1000e_bat_filter_ready = true;
+        } else {
+          t1000e_bat_filtered_mv += (battery_mv - t1000e_bat_filtered_mv) * 0.5f;
+        }
+        battery_voltage = t1000e_bat_filtered_mv / 1000.0f;
+        battery_percent = (float)t1000e_bat_percent_from_mv(t1000e_bat_filtered_mv);
+        battery_installed = true;
+        battery_ready = true;
+        t1000e_bat_measurement_valid = true;
+      } else {
+        t1000e_bat_measurement_valid = false;
+        if (battery_ready && battery_state != BATTERY_STATE_UNKNOWN) {
+          battery_state = BATTERY_STATE_UNKNOWN;
+          t1000e_bat_report_pending = true;
+        }
+      }
+    }
+
+    if (battery_ready) {
+      if (t1000e_bat_measurement_valid) {
+        uint8_t state_now = t1000e_bat_state_from_pins();
+        if (state_now != battery_state) {
+          battery_state = state_now;
+          t1000e_bat_report_pending = true;
+        }
+      }
+      uint8_t pct = (uint8_t)battery_percent;
+      int pct_delta = (int)pct - (int)t1000e_bat_reported_percent;
+      if (pct_delta < 0) { pct_delta = -pct_delta; }
+      bool periodic = (uint32_t)(now - t1000e_bat_last_report_ms) >= T1000E_BAT_REPORT_MS;
+      bool changed = pct_delta >= T1000E_BAT_REPORT_DELTA;
+      if (t1000e_bat_report_pending || periodic || changed) {
+        kiss_indicate_battery();
+        t1000e_bat_last_report_ms = now;
+        t1000e_bat_reported_percent = pct;
+        t1000e_bat_report_pending = false;
+      }
+      if (t1000e_bat_measurement_valid && bt_state == BT_STATE_CONNECTED) {
+        if (pct != t1000e_bat_ble_percent) {
+          blebas.write(pct);
+          t1000e_bat_ble_percent = pct;
+        }
+      }
+    }
+  #elif BOARD_MODEL == BOARD_RNODE_NG_21 || BOARD_MODEL == BOARD_LORA32_V2_1 || BOARD_MODEL == BOARD_HELTEC32_V3 || BOARD_MODEL == BOARD_HELTEC32_V4 || BOARD_MODEL == BOARD_TDECK || BOARD_MODEL == BOARD_T3S3 || BOARD_MODEL == BOARD_HELTEC_T114 || BOARD_MODEL == BOARD_TECHO
     battery_installed = true;
     #if BOARD_MODEL == BOARD_HELTEC32_V3 || BOARD_MODEL == BOARD_HELTEC32_V4
       battery_indeterminate = false;
@@ -390,6 +517,7 @@ void measure_battery() {
     }
   #endif
 
+  #if BOARD_MODEL != BOARD_T1000E
   if (battery_ready) {
     pmu_rc++;
     if (pmu_rc%PMU_R_INTERVAL == 0) {
@@ -397,6 +525,7 @@ void measure_battery() {
       if (pmu_temp_sensor_ready) { kiss_indicate_temperature(); }
     }
   }
+  #endif
 }
 
 void update_pmu() {
@@ -645,6 +774,17 @@ bool init_pmu() {
 
 
     return true; 
+  #elif BOARD_MODEL == BOARD_T1000E
+    pinMode(pin_vbat, INPUT);
+    pinMode(pin_sense_en, OUTPUT);
+    digitalWrite(pin_sense_en, LOW);
+    pinMode(pin_chrg_det, INPUT);
+    pinMode(pin_chrg_done, INPUT);
+    pinMode(pin_ext_pwr, INPUT);
+    analogReference(AR_INTERNAL_3_0);
+    analogReadResolution(12);
+    analogSampleTime(20);
+    return true;
   #else
     return false;
   #endif
